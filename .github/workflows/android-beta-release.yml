@@ -1,0 +1,123 @@
+name: Publicar APK beta de HoneyFlower
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/android-beta-release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-beta-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+      VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verificar modelo y configuracion publica
+        shell: bash
+        run: |
+          echo "95e785a98b7278206808a5f180bb549d9c40abdaeaf7e61b838ab7a87f545d27  apps/mobile/android/app/src/main/assets/mobilenet_doble.onnx" | sha256sum --check
+          if [[ -n "$VITE_SUPABASE_PUBLISHABLE_KEY" && "$VITE_SUPABASE_PUBLISHABLE_KEY" != sb_publishable_* ]]; then
+            echo "::error::La clave de Supabase debe ser publicable, nunca privada."
+            exit 1
+          fi
+      - name: Dependencias, pruebas locales y compilacion web
+        run: |
+          npm ci
+          npm run test:local
+          npm run build
+      - name: Sincronizar Capacitor
+        run: npm run android:sync --workspace @honeyflower/mobile
+      - name: Compilar APK Android de prueba
+        working-directory: apps/mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - name: Verificar y preparar APK
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          VERSION="$(node -p "require('./apps/mobile/package.json').version")"
+          APK="HoneyFlower-${VERSION}-mobilenettest.apk"
+          cp apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk "release-assets/$APK"
+          SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          test -n "$SIGNER"
+          "$SIGNER" verify --verbose "release-assets/$APK"
+          MODEL_HASH="$(unzip -p "release-assets/$APK" assets/mobilenet_doble.onnx | sha256sum | cut -d' ' -f1)"
+          test "$MODEL_HASH" = 95e785a98b7278206808a5f180bb549d9c40abdaeaf7e61b838ab7a87f545d27
+          (cd release-assets && sha256sum "$APK" > "$APK.sha256")
+          printf 'v%s-mobilenettest\n' "$VERSION" > release-assets/tag.txt
+          cat > release-assets/notes.md <<'NOTES'
+          ## HoneyFlower - Beta de Android
+
+          Version de prueba con los avances de 0.8.0-avance3 y la deteccion en el dispositivo mediante MobileNet/ONNX.
+
+          - Seguimiento de habitos y consumo de agua.
+          - Persistencia local y soporte de sincronizacion offline-first.
+          - Nuevo flujo de camara, clasificacion visual experimental y confirmacion del usuario.
+          - Modelo ONNX incluido en el APK.
+
+          ## Instalacion
+
+          Descarga el archivo **.apk** de Assets desde un dispositivo Android 7.0 (API 24) o superior y permite la instalacion desde la fuente elegida si Android lo solicita.
+
+          APK de prueba firmado con clave debug; usa un identificador separado de la app regular. No es una version de Google Play ni una version estable. La precision del clasificador y el funcionamiento en distintos dispositivos aun requieren pruebas. La deteccion visual no confirma la ingestion.
+          NOTES
+          if [[ -n "$VITE_SUPABASE_URL" && "$VITE_SUPABASE_URL" == https://* && "$VITE_SUPABASE_PUBLISHABLE_KEY" == sb_publishable_* ]]; then
+            printf '\nIncluye configuracion publica de Supabase; los servicios dependen de la disponibilidad del backend.\n' >> release-assets/notes.md
+          else
+            printf '\nEl APK funciona en modo local; el inicio de sesion y la sincronizacion en la nube no tienen configuracion publica en esta compilacion.\n' >> release-assets/notes.md
+          fi
+          printf '\nIncluye archivo SHA-256 para verificar la integridad de la descarga.\n' >> release-assets/notes.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: honeyflower-beta-release
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: honeyflower-beta-release
+          path: release-assets
+      - name: Publicar pre-release de GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          TAG="$(cat release-assets/tag.txt)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::El release $TAG ya existe. No se sobrescribira."
+            exit 1
+          fi
+          gh release create "$TAG" release-assets/*.apk release-assets/*.sha256 \
+            --target "$GITHUB_SHA" \
+            --title "HoneyFlower ${TAG#v} - Beta Android" \
+            --notes-file release-assets/notes.md \
+            --prerelease
